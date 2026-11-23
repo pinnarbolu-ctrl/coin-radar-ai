@@ -191,9 +191,16 @@ V11_GEC_RSI_MAX = 72.0
 # Güçlü Devam Teyidi mesajına dönüştürülür. Bu kapı özellikle sabit False'tur:
 # Railway'de kalmış eski bir ortam değişkeni sınıfı yeniden canlıya açamaz.
 V11_GUCLU_AL_CANLI_AKTIF = False
-V11_GUCLU_DEVAM_MESAJ_AKTIF = os.getenv("V11_GUCLU_DEVAM_MESAJ_AKTIF", "1") == "1"
+V11_GUCLU_DEVAM_MESAJ_AKTIF = False  # V16: Güçlü Devam yalnız gölge; eski ortam ayarı canlıya açamaz
 V11_GUCLU_DEVAM_HEDEFLERI = (3.0, 5.0)
-V11_CANLI_SURUM_ETIKETI = "DEVAM-TEYIT-V2"
+# Yalniz Guclu Devam firsat mesaji canli; diger siniflar golgede izlenir.
+V11_SADECE_GUCLU_DEVAM_CANLI = True
+V11_CANLI_SURUM_ETIKETI = "V16-EMIR-DEFTERI-ANI-TEYITLI"
+# V11 iyilestirme: devam kalitesini gec kalma tetiginden ayri olc.
+# Bu esikler sinyal kapisi DEGILDIR; canli mesajlari kaybettirmez.
+V11_DEVAM_KALITE_MIN_TEYIT = 2
+V11_DEVAM_KALITE_MIN_DEVAM = 65.0
+V11_DEVAM_KALITE_MIN_AI = 65.0
 V11_UST_DUZEY_ERKEN_MIN = 60
 V11_SEVIYE2_AI_MIN = 90.0
 V11_SEVIYE2_DEVAM_MIN = 80.0
@@ -1508,6 +1515,9 @@ def yuzde5_basariraporu_gerekirse_gonder():
     giris_raporu = giris_zamani_deneyi_raporu(pencere_bas, pencere_son)
     print(giris_raporu)
     rapor_gonderimleri.append(telegram_gonder(giris_raporu))
+    v14_rapor = v14_yol_raporu(pencere_bas, pencere_son)
+    print(v14_rapor)
+    rapor_gonderimleri.append(telegram_gonder(v14_rapor))
     _yuzde5_rapor_durumunu_kaydet(planli_ts, rapor_gonderimleri)
 
 
@@ -2099,6 +2109,112 @@ def _izle_takip_kaydet():
         os.replace(gecici, IZLE_TAKIP_DOSYA)
     except Exception as e:
         print("İZLE hedef takip dosyası yazılamadı:", e)
+
+
+# V14: canlı fırsat yollarını aynı 3 saatlik giriş-fiyatı cetvelinde ölç.
+# Ani Hareket ve Güçlü Devam için yalnız hedef bildirimlerini saymak
+# kazanan yanlılığı yaratır; başarısızlar da kalıcı kaydedilir.
+V14_KARSILASTIRMA_DOSYA = os.path.join(_AL_DEFAULT_DIR, "v11_v14_canli_yol_sonuclari.json")
+V14_KARSILASTIRMA_SURESI = 3 * 60 * 60
+
+
+def _v14_yukle():
+    try:
+        with open(V14_KARSILASTIRMA_DOSYA, "r", encoding="utf-8") as f:
+            veri = json.load(f)
+        return veri if isinstance(veri, list) else []
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+V14_YOL_KAYITLARI = _v14_yukle()
+
+
+def _v14_kaydet():
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(V14_KARSILASTIRMA_DOSYA)), exist_ok=True)
+        gecici = V14_KARSILASTIRMA_DOSYA + ".tmp"
+        with open(gecici, "w", encoding="utf-8") as f:
+            json.dump(V14_YOL_KAYITLARI, f, ensure_ascii=False)
+        os.replace(gecici, V14_KARSILASTIRMA_DOSYA)
+    except Exception as e:
+        print("V14 karşılaştırma kaydı hatası:", e)
+
+
+def v14_yol_baslat(symbol, fiyat, yol):
+    try:
+        fiyat = float(fiyat)
+        if not symbol or fiyat <= 0 or not yol:
+            return
+        simdi = time.time()
+        # Aynı yol ve aynı coin için 3 saat içinde tekrar bildirim sayma.
+        if any(k.get("symbol") == symbol and k.get("yol") == yol
+               and simdi - float(k.get("zaman", 0)) < V14_KARSILASTIRMA_SURESI
+               for k in V14_YOL_KAYITLARI):
+            return
+        V14_YOL_KAYITLARI.append({
+            "symbol": symbol, "yol": yol, "zaman": simdi, "giris": fiyat,
+            "max_getiri": 0.0, "min_getiri": 0.0, "tamamlandi": False,
+            "ilk_3_ts": None, "ilk_5_ts": None,
+        })
+        _v14_kaydet()
+    except Exception as e:
+        print("V14 başlangıç hatası:", e)
+
+
+def v14_yol_guncelle(ticker):
+    fiyatlar = {}
+    for coin in ticker:
+        try:
+            sym, fiyat = coin.get("pair", ""), float(coin.get("last", 0) or 0)
+            if sym and fiyat > 0:
+                fiyatlar[sym] = fiyat
+        except (ValueError, TypeError, AttributeError):
+            continue
+    simdi, degisti = time.time(), False
+    for k in V14_YOL_KAYITLARI:
+        if k.get("tamamlandi"):
+            continue
+        giris = float(k.get("giris", 0) or 0)
+        fiyat = fiyatlar.get(k.get("symbol"))
+        if giris > 0 and fiyat:
+            getiri = (fiyat / giris - 1) * 100
+            k["max_getiri"] = max(float(k.get("max_getiri", 0)), getiri)
+            k["min_getiri"] = min(float(k.get("min_getiri", 0)), getiri)
+            for hedef in (3, 5):
+                if getiri >= hedef and k.get(f"ilk_{hedef}_ts") is None:
+                    k[f"ilk_{hedef}_ts"] = simdi
+            degisti = True
+        if simdi - float(k.get("zaman", simdi)) >= V14_KARSILASTIRMA_SURESI:
+            k["tamamlandi"] = True
+            degisti = True
+    if degisti:
+        _v14_kaydet()
+
+
+def v14_yol_raporu(baslangic, bitis):
+    yollar = (("V11 GÜÇLÜ DEVAM", "🚀 Güçlü Devam [GÖLGE]"),
+             ("ANİ ÜST DÜZEY", "🏆 Emir Defteri [CANLI]"),
+             ("ANİ TEYİTLİ", "⚡ Ani Teyitli [CANLI]"))
+    satirlar = ["📊 V11 V16 EMİR DEFTERİ / ANİ TEYİTLİ CANLI KARŞILAŞTIRMASI", "3 saatlik giriş fiyatı baz alınır."]
+    for kod, ad in yollar:
+        tamam = [k for k in V14_YOL_KAYITLARI if k.get("yol") == kod
+                 and k.get("tamamlandi") and baslangic <= float(k.get("zaman", 0)) < bitis]
+        bekleyen = sum(1 for k in V14_YOL_KAYITLARI if k.get("yol") == kod
+                       and not k.get("tamamlandi") and baslangic <= float(k.get("zaman", 0)) < bitis)
+        n = len(tamam)
+        def oran(test):
+            return 100.0 * sum(bool(test(k)) for k in tamam) / n if n else 0.0
+        satirlar.append(
+            f"• {ad}: n={n} | +%3 %{oran(lambda k: k['max_getiri'] >= 3):.1f} | "
+            f"+%5 %{oran(lambda k: k['max_getiri'] >= 5):.1f} | "
+            f"+%10 %{oran(lambda k: k['max_getiri'] >= 10):.1f} | "
+            f"yanlış %{oran(lambda k: k['max_getiri'] < 5 and k['min_getiri'] <= -2.5):.1f} | "
+            f"bekleyen={bekleyen}"
+        )
+    satirlar.append("Not: Yanlış = +%5 görmeden -%2,5; fiyatların gözlendiği aralıklar ölçülür. "
+                    "Başlıklar arasında gerçek kazanç garantisi yoktur.")
+    return "\n".join(satirlar)
 
 
 def izle_takip_baslat(aday):
@@ -4610,10 +4726,12 @@ def ani_hareket_erken_guncelle(ticker):
             and float(teyit.get("spread", 999) or 999) <= ANI_UST_MAX_SPREAD
         )
         sinif_basligi = (
-            "🏆 ANİ HAREKET — ÜST DÜZEY"
+            "🏆 EMİR DEFTERİ — ÜST DÜZEY"
             if ust_duzey else "⚡ ANİ HAREKET — TEYİTLİ"
         )
         takip_kaynagi = "ANİ ÜST DÜZEY" if ust_duzey else "ANİ TEYİTLİ"
+        # V16: Her iki emir-defteri teyitli ani yol canlıdır.
+        # Üst düzey ve teyitli ayrı ölçülür; aynı taramada kota paylaşırlar.
         mesaj = (
             f"{sinif_basligi}\n"
             f"{kalin_coin_yazisi(gorunen)}\n"
@@ -4632,6 +4750,7 @@ def ani_hareket_erken_guncelle(ticker):
         )
         print(mesaj)
         if telegram_gonder(mesaj):
+            v14_yol_baslat(symbol, aday["fiyat"], takip_kaynagi)
             symbol = aday["symbol"]
             ANI_ERKEN_SON_MESAJ[symbol] = simdi
             ANI_ERKEN_GLOBAL_MESAJLAR.append(simdi)
@@ -5930,6 +6049,7 @@ while True:
                 # Böylece aynı taramada bulunan coinler tek uzun mesajda birleşmez.
                 gonderilenler = []
                 gec_teyitler = []
+                v11_sessiz_al_golge = []
                 erken_izleler = []
 
                 for a in gonderilecekler:
@@ -6543,6 +6663,25 @@ while True:
                     _gec_teyit = bool(_gec_nedenleri)
                     a["v11_gec_teyit"] = _gec_teyit
                     a["v11_gec_teyit_nedenleri"] = list(_gec_nedenleri)
+                    # Gec kalma ile hareketin devam kalitesini karistirma.
+                    # Mevcut canli GUÇLU DEVAM mesajini KESMEZ; bilgi verir.
+                    _devam_teyitleri = [
+                        ad for ad, uygun in (
+                            ("trend", _ema_yon == "Yukarı"),
+                            ("momentum", bool(a.get("momentum_hizlaniyor"))),
+                            ("lider", bool(a.get("lider_gucleniyor"))),
+                            ("BTC farkı", bool(a.get("btc_farki_aciliyor"))),
+                            ("basamak", bool(a.get("basamakli_trend"))),
+                        ) if uygun
+                    ]
+                    _devam_kalite_uygun = bool(
+                        len(_devam_teyitleri) >= V11_DEVAM_KALITE_MIN_TEYIT
+                        and float(a.get("devam_gucu", 0) or 0) >= V11_DEVAM_KALITE_MIN_DEVAM
+                        and float(a.get("ai_skoru", 0) or 0) >= V11_DEVAM_KALITE_MIN_AI
+                        and not _risk_yuksek
+                    )
+                    a["v11_devam_kalite_uygun"] = _devam_kalite_uygun
+                    a["v11_devam_kalite_teyitleri"] = list(_devam_teyitleri)
 
                     _seviye1 = bool(
                         _beam_yolu
@@ -6663,6 +6802,16 @@ while True:
                         _karar_gorunumu = "🟡 İZLE"
                     else:
                         _karar_gorunumu = "🟢 AL"
+                    _devam_kalite_satiri = (
+                        ("🧭 Devam kalitesi: " + ("GÜÇLÜ" if _devam_kalite_uygun else "TEYİT SINIRLI")
+                         + f" | {len(_devam_teyitleri)}/5 teyit"
+                         + (" | " + ", ".join(_devam_teyitleri) if _devam_teyitleri else "") + "\n")
+                        if _gec_teyit else ""
+                    )
+                    _guclu_izle_satiri = (
+                        "ℹ️ Güçlü profil İZLE: eski Güçlü AL yolu güvenlik nedeniyle canlı AL değil.\n"
+                        if a.get("v11_guclu_al_izle") else ""
+                    )
                     _gec_neden_satiri = (
                         "✅ Devam teyidi: " + " • ".join(_gec_nedenleri) + "\n"
                         if _gec_teyit else ""
@@ -6673,7 +6822,7 @@ while True:
                         f"{_seviye_basligi}{_yol_basligi}"
                         f"{_sira_prefix} {gorunen_coin} | {a.get('radar_kategori', '')} + {_karar_gorunumu}{_onceki_5_etiket}\n"\
                         f"{_kalite_isareti}\n"
-                        f"{_gec_neden_satiri}"
+                        f"{_gec_neden_satiri}{_devam_kalite_satiri}{_guclu_izle_satiri}"
                         f"{_btc_sok_satir}"
                         f"🎯 Devam Gücü: {_al_odak_puani}/100 | {_al_odak_etiket}\n"
                         f"⚡ Erken Yakalama: {_erken_yakalama_puani}/100 | {_erken_yakalama_etiket}\n"
@@ -6701,11 +6850,15 @@ while True:
                             _devam_gonderildi = telegram_gonder(mesaj)
                             a["v11_guclu_devam_mesaji"] = bool(_devam_gonderildi)
                             if _devam_gonderildi:
+                                v14_yol_baslat(symbol, a.get("fiyat", 0), "V11 GÜÇLÜ DEVAM")
                                 _devam_takip = dict(a)
                                 _devam_takip["izle_kaynak"] = "V11 GÜÇLÜ DEVAM"
                                 _devam_takip["izle_hedef_esikleri"] = V11_GUCLU_DEVAM_HEDEFLERI
                                 izle_takip_baslat(_devam_takip)
                         else:
+                            # Canlı gönderilmese de adayın giriş fiyatından sonraki
+                            # üç saatlik +%3/+%5/yanlış sonucunu kaybetme.
+                            v14_yol_baslat(symbol, a.get("fiyat", 0), "V11 GÜÇLÜ DEVAM")
                             print(
                                 f"[V11 GÜÇLÜ DEVAM/GÖLGE] {symbol} | "
                                 + " • ".join(_gec_nedenleri)
@@ -6721,7 +6874,15 @@ while True:
                     # Telegram'da yalnız erken Üst Düzey/Güçlü/İzle sınıfları
                     # sade tek başlıkla gösterilir.
                     print(mesaj)
-                    _mesaj_gonderildi = telegram_gonder(mesaj)
+                    if V11_SADECE_GUCLU_DEVAM_CANLI:
+                        # Bu adaylarin karari korunur fakat Telegram'a gitmez.
+                        # Raporun canli AL basarisina da karistirilmaz.
+                        _mesaj_gonderildi = False
+                        if _seviye != 3:
+                            v11_sessiz_al_golge.append(dict(a))
+                        print(f"[V11 GOLGE / TELEGRAM KAPALI] {symbol} | {_seviye_basligi.strip()}")
+                    else:
+                        _mesaj_gonderildi = telegram_gonder(mesaj)
                     if _seviye == 3:
                         # Erken fakat kalite puanları henüz yeterli değil.
                         # Görünür izleme mesajıdır; canlı AL ve gerçek emir değildir.
@@ -6737,6 +6898,12 @@ while True:
                             v11_kontrollu_erken_al=bool(_kontrollu_erken_al),
                         )
                         continue
+                    if not _mesaj_gonderildi:
+                        top10_golge_asama_guncelle(
+                            symbol, "v11_sessiz_al_golge", telegram_al=False,
+                            v11_seviye=int(_seviye),
+                        )
+                        continue
                     # Mesaj gönderildikten sonra sıra olayını kalıcı kayda al.
                     a["_sinyal_event_id"] = _sinyal_sira_ekle(a.get("symbol", ""), a.get("fiyat", 0))
                     # Gönderilmiş her AL için fiyat devamını izler; AL kararını değiştirmez.
@@ -6749,6 +6916,15 @@ while True:
                         v11_seviye=int(_seviye),
                         v11_kontrollu_ust_duzey=bool(_kontrollu_ust_duzey),
                     )
+
+                # Telegram'a gonderilmeyen AL profilleri de 3 saatlik golge
+                # ogrenmeye girer; canli AL ve kar bildirimine girmez.
+                for _a in v11_sessiz_al_golge:
+                    al_ogrenme_baslat(
+                        _a, btc_d, piyasa_fiyatlari, piyasa_medyan3,
+                        btc_giris_fiyati, kayit_tipi="v11_sessiz_al_golge",
+                    )
+                    giris_zamani_deneyi_baslat(_a)
 
                 # Yalnızca gerçekten gönderilen AL'ları +%3 kâr bildirimi ve 3 saatlik rejim öğrenmesi için takip et.
                 for _a in gonderilenler:
@@ -6801,6 +6977,7 @@ while True:
                 r.raise_for_status()
                 _ara_ticker = r.json().get("data", [])
                 ani_hareket_erken_guncelle(_ara_ticker)
+                v14_yol_guncelle(_ara_ticker)
                 birikim_on_alarm_guncelle(_ara_ticker)
                 if AL_TAKIP or IZLE_TAKIP or giris_zamani_deneyi_aktif_mi() or top10_hizli_aktif_mi():
                     al_takip_guncelle(_ara_ticker)
