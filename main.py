@@ -195,7 +195,7 @@ V11_GUCLU_DEVAM_MESAJ_AKTIF = False  # V16: Güçlü Devam yalnız gölge; eski 
 V11_GUCLU_DEVAM_HEDEFLERI = (3.0, 5.0)
 # Yalniz Guclu Devam firsat mesaji canli; diger siniflar golgede izlenir.
 V11_SADECE_GUCLU_DEVAM_CANLI = True
-V11_CANLI_SURUM_ETIKETI = "V16-EMIR-DEFTERI-ANI-TEYITLI"
+V11_CANLI_SURUM_ETIKETI = "V17-EMIR-DEFTERI-ELIT-ANI"
 # V11 iyilestirme: devam kalitesini gec kalma tetiginden ayri olc.
 # Bu esikler sinyal kapisi DEGILDIR; canli mesajlari kaybettirmez.
 V11_DEVAM_KALITE_MIN_TEYIT = 2
@@ -2141,7 +2141,7 @@ def _v14_kaydet():
         print("V14 karşılaştırma kaydı hatası:", e)
 
 
-def v14_yol_baslat(symbol, fiyat, yol):
+def v14_yol_baslat(symbol, fiyat, yol, metrikler=None):
     try:
         fiyat = float(fiyat)
         if not symbol or fiyat <= 0 or not yol:
@@ -2156,6 +2156,7 @@ def v14_yol_baslat(symbol, fiyat, yol):
             "symbol": symbol, "yol": yol, "zaman": simdi, "giris": fiyat,
             "max_getiri": 0.0, "min_getiri": 0.0, "tamamlandi": False,
             "ilk_3_ts": None, "ilk_5_ts": None,
+            "metrikler": metrikler or {},
         })
         _v14_kaydet()
     except Exception as e:
@@ -2181,7 +2182,7 @@ def v14_yol_guncelle(ticker):
             getiri = (fiyat / giris - 1) * 100
             k["max_getiri"] = max(float(k.get("max_getiri", 0)), getiri)
             k["min_getiri"] = min(float(k.get("min_getiri", 0)), getiri)
-            for hedef in (3, 5):
+            for hedef in (3, 5, 6, 10):
                 if getiri >= hedef and k.get(f"ilk_{hedef}_ts") is None:
                     k[f"ilk_{hedef}_ts"] = simdi
             degisti = True
@@ -2195,8 +2196,10 @@ def v14_yol_guncelle(ticker):
 def v14_yol_raporu(baslangic, bitis):
     yollar = (("V11 GÜÇLÜ DEVAM", "🚀 Güçlü Devam [GÖLGE]"),
              ("ANİ ÜST DÜZEY", "🏆 Emir Defteri [CANLI]"),
-             ("ANİ TEYİTLİ", "⚡ Ani Teyitli [CANLI]"))
-    satirlar = ["📊 V11 V16 EMİR DEFTERİ / ANİ TEYİTLİ CANLI KARŞILAŞTIRMASI", "3 saatlik giriş fiyatı baz alınır."]
+             ("ANİ TEYİTLİ", "⚡ Eski Ani Teyitli"),
+             ("ANİ ELİT", "🚀 Ani Elit [CANLI]"),
+             ("ANİ FİLTRE GÖLGE", "Ani Elenen [GÖLGE]"))
+    satirlar = ["📊 V11 V17 EMİR DEFTERİ / ANİ ELİT / GÖLGE KARŞILAŞTIRMASI", "3 saatlik giriş fiyatı baz alınır."]
     for kod, ad in yollar:
         tamam = [k for k in V14_YOL_KAYITLARI if k.get("yol") == kod
                  and k.get("tamamlandi") and baslangic <= float(k.get("zaman", 0)) < bitis]
@@ -2208,6 +2211,7 @@ def v14_yol_raporu(baslangic, bitis):
         satirlar.append(
             f"• {ad}: n={n} | +%3 %{oran(lambda k: k['max_getiri'] >= 3):.1f} | "
             f"+%5 %{oran(lambda k: k['max_getiri'] >= 5):.1f} | "
+            f"+%6 %{oran(lambda k: k['max_getiri'] >= 6):.1f} | "
             f"+%10 %{oran(lambda k: k['max_getiri'] >= 10):.1f} | "
             f"yanlış %{oran(lambda k: k['max_getiri'] < 5 and k['min_getiri'] <= -2.5):.1f} | "
             f"bekleyen={bekleyen}"
@@ -4725,11 +4729,17 @@ def ani_hareket_erken_guncelle(ticker):
             and float(teyit.get("derinlik_orani", 0) or 0) >= ANI_UST_MIN_DERINLIK
             and float(teyit.get("spread", 999) or 999) <= ANI_UST_MAX_SPREAD
         )
+        metrikler = {k: aday.get(k) for k in ("d10", "hareket", "hacim_pulse", "rel_btc", "rel_piyasa")}
+        metrikler.update({k: teyit.get(k) for k in ("skor", "islem_baskisi", "spread", "derinlik_orani")})
+        elit = v17_ani_elit(aday, teyit)
+        if not ust_duzey and not elit:
+            v14_yol_baslat(symbol, aday["fiyat"], "ANİ FİLTRE GÖLGE", metrikler)
+            continue
         sinif_basligi = (
             "🏆 EMİR DEFTERİ — ÜST DÜZEY"
-            if ust_duzey else "⚡ ANİ HAREKET — TEYİTLİ"
+            if ust_duzey else "🚀🚀 ANİ HAREKET — ELİT TEYİTLİ"
         )
-        takip_kaynagi = "ANİ ÜST DÜZEY" if ust_duzey else "ANİ TEYİTLİ"
+        takip_kaynagi = "ANİ ÜST DÜZEY" if ust_duzey else "ANİ ELİT"
         # V16: Her iki emir-defteri teyitli ani yol canlıdır.
         # Üst düzey ve teyitli ayrı ölçülür; aynı taramada kota paylaşırlar.
         mesaj = (
@@ -4750,7 +4760,7 @@ def ani_hareket_erken_guncelle(ticker):
         )
         print(mesaj)
         if telegram_gonder(mesaj):
-            v14_yol_baslat(symbol, aday["fiyat"], takip_kaynagi)
+            v14_yol_baslat(symbol, aday["fiyat"], takip_kaynagi, metrikler)
             symbol = aday["symbol"]
             ANI_ERKEN_SON_MESAJ[symbol] = simdi
             ANI_ERKEN_GLOBAL_MESAJLAR.append(simdi)
@@ -4758,7 +4768,7 @@ def ani_hareket_erken_guncelle(ticker):
             izle_takip_baslat({
                 "symbol": symbol,
                 "fiyat": aday["fiyat"],
-                "izle_kaynak": takip_kaynagi,
+                "izle_kaynak": "ANİ ÜST DÜZEY" if ust_duzey else "ANİ TEYİTLİ",
             })
 
 
@@ -4954,6 +4964,17 @@ def _birikim_islem_ozet(symbol, orta):
         "islem_tutari": toplam,
         "islem_sayisi": len(islemler),
     }
+
+
+def v17_ani_elit(a, t):
+    try:
+        return (t["skor"] >= 90 and t["islem_baskisi"] >= .85
+                and 0 <= t["spread"] <= .25 and t["derinlik_orani"] >= 1.4
+                and a["hacim_pulse"] >= 4 and a["d10"] >= .20
+                and a["hareket"] >= .30 and a["rel_btc"] >= .25
+                and a["rel_piyasa"] >= .25)
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def ani_emir_defteri_teyidi(aday):
