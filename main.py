@@ -47,8 +47,9 @@ ANI_ERKEN_SOGUMA = 60 * 60
 ANI_ERKEN_MIN_ORNEK = 3
 ANI_ERKEN_MIN_ORNEK_ARALIGI = 7
 ANI_ERKEN_GLOBAL_PENCERE = 5 * 60
-ANI_ERKEN_GLOBAL_MESAJ_LIMITI = 1
-ANI_EMIR_MAX_DERIN_ADAY = 3
+ANI_ERKEN_GLOBAL_MESAJ_LIMITI = 3
+V18_KIRILIM_GECMIS = {}
+ANI_EMIR_MAX_DERIN_ADAY = 6
 ANI_EMIR_MIN_TEYIT_SKORU = 60
 ANI_EMIR_MIN_DERINLIK = 1.10
 ANI_EMIR_MIN_TEPE_ORANI = 0.80
@@ -195,7 +196,7 @@ V11_GUCLU_DEVAM_MESAJ_AKTIF = False  # V16: Güçlü Devam yalnız gölge; eski 
 V11_GUCLU_DEVAM_HEDEFLERI = (3.0, 5.0)
 # Yalniz Guclu Devam firsat mesaji canli; diger siniflar golgede izlenir.
 V11_SADECE_GUCLU_DEVAM_CANLI = True
-V11_CANLI_SURUM_ETIKETI = "V17-EMIR-DEFTERI-ELIT-ANI"
+V11_CANLI_SURUM_ETIKETI = "V18-ERKEN-KIRILIM"
 # V11 iyilestirme: devam kalitesini gec kalma tetiginden ayri olc.
 # Bu esikler sinyal kapisi DEGILDIR; canli mesajlari kaybettirmez.
 V11_DEVAM_KALITE_MIN_TEYIT = 2
@@ -2198,8 +2199,9 @@ def v14_yol_raporu(baslangic, bitis):
              ("ANİ ÜST DÜZEY", "🏆 Emir Defteri [CANLI]"),
              ("ANİ TEYİTLİ", "⚡ Eski Ani Teyitli"),
              ("ANİ ELİT", "🚀 Ani Elit [CANLI]"),
+             ("ERKEN KIRILIM", "🚨 Erken Kırılım [CANLI]"),
              ("ANİ FİLTRE GÖLGE", "Ani Elenen [GÖLGE]"))
-    satirlar = ["📊 V11 V17 EMİR DEFTERİ / ANİ ELİT / GÖLGE KARŞILAŞTIRMASI", "3 saatlik giriş fiyatı baz alınır."]
+    satirlar = ["📊 V11 V18 ERKEN KIRILIM / EMİR DEFTERİ / ANİ ELİT / GÖLGE KARŞILAŞTIRMASI", "3 saatlik giriş fiyatı baz alınır."]
     for kod, ad in yollar:
         tamam = [k for k in V14_YOL_KAYITLARI if k.get("yol") == kod
                  and k.get("tamamlandi") and baslangic <= float(k.get("zaman", 0)) < bitis]
@@ -4535,6 +4537,9 @@ def ani_hareket_erken_guncelle(ticker):
         if gecmis and simdi - float(gecmis[-1].get("ts", 0) or 0) < ANI_ERKEN_MIN_ORNEK_ARALIGI:
             continue
         gecmis.append({"ts": simdi, "fiyat": fiyat, "hacim": hacim})
+        kg = V18_KIRILIM_GECMIS.setdefault(symbol, [])
+        kg.append((simdi, fiyat, hacim))
+        V18_KIRILIM_GECMIS[symbol] = [x for x in kg if simdi-x[0] <= 900][-130:]
         ANI_ERKEN_GECMIS[symbol] = [
             x for x in gecmis
             if simdi - float(x.get("ts", 0) or 0) <= ANI_ERKEN_GECMIS_SURESI
@@ -4599,7 +4604,7 @@ def ani_hareket_erken_guncelle(ticker):
         if d10 is None or d20 is None:
             continue
         toplam_hareket = d20
-        if not (ANI_ERKEN_MIN_HAREKET <= toplam_hareket <= ANI_ERKEN_MAX_HAREKET):
+        if not (ANI_ERKEN_MIN_HAREKET <= toplam_hareket <= 3.0):
             continue
 
         piyasa_ref = piyasa20_medyan if d20 is not None else piyasa10_medyan
@@ -4634,7 +4639,8 @@ def ani_hareket_erken_guncelle(ticker):
                 hacim_gecerli = son_hacim > 0
 
         # "İlk ölçüm" artık hiçbir koşulda ani hareket mesajı üretemez.
-        if not hacim_gecerli:
+        kirilim, kirilim_hacim = v18_kirilim(V18_KIRILIM_GECMIS.get(symbol, []), d10, d20, rel_btc, rel_piyasa, spread)
+        if not hacim_gecerli and not kirilim:
             continue
 
         # Yalnız olağan dışı hareketler: yüksek göreceli hız, gerçek hacim
@@ -4657,7 +4663,7 @@ def ani_hareket_erken_guncelle(ticker):
         puan += 1 if hacim_pulse >= 1.50 else 0
         puan += 1 if spread is not None and spread <= 0.35 else 0
         teyitli_yol = bool(
-            toplam_hareket >= ANI_ERKEN_MIN_HAREKET
+            ANI_ERKEN_MIN_HAREKET <= toplam_hareket <= ANI_ERKEN_MAX_HAREKET
             and d10 >= 0.08
             and onceki_adim >= 0.00
             and hacim_pulse >= ANI_ERKEN_MIN_HACIM_PULSE
@@ -4668,7 +4674,7 @@ def ani_hareket_erken_guncelle(ticker):
             and spread <= ANI_ERKEN_MAX_SPREAD
             and puan >= ANI_ERKEN_MIN_PUAN
         )
-        if not (hizli_yol or teyitli_yol):
+        if not (hizli_yol or teyitli_yol or kirilim):
             continue
 
         mesaj_adaylari.append({
@@ -4681,6 +4687,8 @@ def ani_hareket_erken_guncelle(ticker):
             "rel_piyasa": rel_piyasa,
             "hacim_pulse": hacim_pulse,
             "ticker_spread": spread,
+            "kirilim": kirilim, "kirilim_hacim": kirilim_hacim,
+            "eski_yol": hizli_yol or teyitli_yol,
         })
 
     # Piyasa topluca oynadığında onlarca bildirim yerine yalnız en güçlü tek
@@ -4698,6 +4706,7 @@ def ani_hareket_erken_guncelle(ticker):
 
     mesaj_adaylari.sort(
         key=lambda x: (
+            bool(x.get("kirilim")),
             int(x.get("puan", 0) or 0),
             float(x.get("hacim_pulse", 0) or 0),
             float(x.get("hareket", 0) or 0),
@@ -4712,7 +4721,7 @@ def ani_hareket_erken_guncelle(ticker):
         if gonderilen >= kalan_kota:
             break
         teyit = ani_emir_defteri_teyidi(aday)
-        if not teyit or not bool(teyit.get("uygun")):
+        if not teyit or not (teyit.get("uygun") or v18_kirilim_teyit(aday, teyit)):
             print(
                 f"[ANİ/EMİR DEFTERİ GÖLGE] {aday['symbol']} | "
                 f"{(teyit or {}).get('neden', 'teyit verisi yok')}"
@@ -4731,19 +4740,23 @@ def ani_hareket_erken_guncelle(ticker):
         )
         metrikler = {k: aday.get(k) for k in ("d10", "hareket", "hacim_pulse", "rel_btc", "rel_piyasa")}
         metrikler.update({k: teyit.get(k) for k in ("skor", "islem_baskisi", "spread", "derinlik_orani")})
-        elit = v17_ani_elit(aday, teyit)
-        if not ust_duzey and not elit:
+        ust_duzey = ust_duzey and bool(aday.get("eski_yol")) and bool(teyit.get("uygun"))
+        elit = bool(aday.get("eski_yol")) and bool(teyit.get("uygun")) and v17_ani_elit(aday, teyit)
+        kirilim = v18_kirilim_teyit(aday, teyit)
+        metrikler.update(kirilim=kirilim, kirilim_hacim=aday.get("kirilim_hacim"))
+        if not ust_duzey and not elit and not kirilim:
             v14_yol_baslat(symbol, aday["fiyat"], "ANİ FİLTRE GÖLGE", metrikler)
             continue
         sinif_basligi = (
-            "🏆 EMİR DEFTERİ — ÜST DÜZEY"
-            if ust_duzey else "🚀🚀 ANİ HAREKET — ELİT TEYİTLİ"
+            "🚨🚀 V11 ERKEN KIRILIM" if kirilim else
+            "🏆 EMİR DEFTERİ — ÜST DÜZEY" if ust_duzey else "🚀🚀 ANİ HAREKET — ELİT TEYİTLİ"
         )
-        takip_kaynagi = "ANİ ÜST DÜZEY" if ust_duzey else "ANİ ELİT"
+        takip_kaynagi = "ERKEN KIRILIM" if kirilim else "ANİ ÜST DÜZEY" if ust_duzey else "ANİ ELİT"
         # V16: Her iki emir-defteri teyitli ani yol canlıdır.
         # Üst düzey ve teyitli ayrı ölçülür; aynı taramada kota paylaşırlar.
         mesaj = (
             f"{sinif_basligi}\n"
+            + (f"15dk taban kırılımı | Hacim: {aday['kirilim_hacim']:.2f}x\n" if kirilim else "") +
             f"{kalin_coin_yazisi(gorunen)}\n"
             f"💰 Fiyat: {_ani_fiyat_yaz(float(aday['fiyat']))}\n"
             f"🎯 Teyit Skoru: {int(teyit['skor'])}/100\n"
@@ -4964,6 +4977,25 @@ def _birikim_islem_ozet(symbol, orta):
         "islem_tutari": toplam,
         "islem_sayisi": len(islemler),
     }
+
+
+def v18_kirilim(g, d10, d20, rb, rp, spread):
+    # En az 5 dakika geçmiş, son iki örnek hariç taban.
+    if len(g) < 25 or g[-1][0]-g[0][0] < 300 or spread is None or not 0 <= spread <= .35:
+        return False, 0.0
+    taban = g[:-2]
+    fiyatlar = [x[1] for x in taban]
+    if min(fiyatlar) <= 0 or _pct(max(fiyatlar), min(fiyatlar)) > 4:
+        return False, 0.0
+    akim = [(b[2]-a[2])/(b[0]-a[0]) for a,b in zip(taban,taban[1:]) if b[0]>a[0] and b[2]>a[2]]
+    if len(akim)<5 or g[-1][0]<=g[-3][0]:
+        return False, 0.0
+    oran = max(0, g[-1][2]-g[-3][2])/(g[-1][0]-g[-3][0])/statistics.median(akim)
+    return bool(.35<=d20<=3 and d10>=.12 and rb>=.25 and rp>=.25 and oran>=3 and _pct(g[-1][1],max(fiyatlar))>=.15), oran
+
+
+def v18_kirilim_teyit(a,t):
+    return bool(a.get("kirilim") and t.get("skor",0)>=70 and t.get("islem_baskisi",0)>=.65 and t.get("derinlik_orani",0)>=1.1 and 0<=t.get("spread",999)<=.35)
 
 
 def v17_ani_elit(a, t):
