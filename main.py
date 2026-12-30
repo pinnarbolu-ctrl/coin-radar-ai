@@ -196,7 +196,7 @@ V11_GUCLU_DEVAM_MESAJ_AKTIF = False  # V16: Güçlü Devam yalnız gölge; eski 
 V11_GUCLU_DEVAM_HEDEFLERI = (3.0, 5.0)
 # Yalniz Guclu Devam firsat mesaji canli; diger siniflar golgede izlenir.
 V11_SADECE_GUCLU_DEVAM_CANLI = True
-V11_CANLI_SURUM_ETIKETI = "V20-IKI-YOL-UST-KIRILIM"
+V11_CANLI_SURUM_ETIKETI = "V21-BUYUK-HAREKET"
 # V11 iyilestirme: devam kalitesini gec kalma tetiginden ayri olc.
 # Bu esikler sinyal kapisi DEGILDIR; canli mesajlari kaybettirmez.
 V11_DEVAM_KALITE_MIN_TEYIT = 2
@@ -2208,7 +2208,7 @@ def v14_yol_raporu(baslangic, bitis):
              ("ERKEN KIRILIM / FİYAT VETO", "Kırılım fiyat veto"),
              ("ANİ ELİT / FİYAT VETO", "Elit fiyat veto"),
              ("ANİ ÜST DÜZEY / FİYAT VETO", "Emir defteri fiyat veto"))
-    satirlar = ["📊 V11 V20 ÜST / ERKEN KIRILIM / EMİR DEFTERİ / ANİ ELİT / GÖLGE KARŞILAŞTIRMASI", "3 saatlik giriş fiyatı baz alınır."]
+    satirlar = ["📊 V11 V21 ÜST / ERKEN KIRILIM / EMİR DEFTERİ / ANİ ELİT / GÖLGE KARŞILAŞTIRMASI", "3 saatlik giriş fiyatı baz alınır."]
     for kod, ad in yollar:
         tamam = [k for k in V14_YOL_KAYITLARI if k.get("yol") == kod
                  and k.get("tamamlandi") and baslangic <= float(k.get("zaman", 0)) < bitis]
@@ -2319,6 +2319,56 @@ def _izle_takip_ogrenmeden_tamamla():
         _izle_takip_kaydet()
 
 
+V21_BUYUK_KAYNAKLAR = ("ERKEN KIRILIM", "ÜST DÜZEY ERKEN KIRILIM", "ANİ ELİT")
+V21_BUYUK_HEDEFLER = (3., 6., 10., 20., 30., 50.)
+
+
+def v21_devam_kontrol(symbol, p, fiyat, getiri, simdi):
+    # Yalnız hedef sonrası; mevcut giriş motorlarına müdahale etmez.
+    tepe = max(float(p.get("v21_tepe", fiyat)), fiyat)
+    p["v21_tepe"] = tepe
+    ornek = [x for x in p.get("v21_ornek", []) if 0 <= simdi-x[0] <= 120]
+    if not ornek or simdi-ornek[-1][0] >= 8:
+        ornek.append([simdi, fiyat])
+    p["v21_ornek"] = ornek
+    if getiri < 10 and 10 not in p.get("bildirilen_esikler", []):
+        return
+    eski = [x for x in ornek if 45 <= simdi-x[0] <= 90]
+    if not eski or simdi-float(p.get("v21_son_kontrol", 0)) < 60:
+        return
+    p["v21_son_kontrol"] = simdi
+    mom = _pct(fiyat, min(eski, key=lambda x: abs(simdi-x[0]-60))[1])
+    geri = -_pct(fiyat, tepe)
+    teyit = ani_emir_defteri_teyidi({"symbol": symbol}) or {}
+    if not all(k in teyit for k in ("islem_baskisi", "derinlik_orani", "spread")):
+        return
+    alici = float(teyit["islem_baskisi"])
+    derinlik = float(teyit["derinlik_orani"])
+    spread = float(teyit["spread"])
+    durum = None
+    if getiri >= 10 and mom >= .3 and alici >= .65 and derinlik >= 1.2 and spread <= .35 and geri < 2:
+        durum = "devam"
+    elif geri >= 2 and mom <= -.3 and (alici < .5 or derinlik < 1):
+        durum = "kayip"
+    if not durum:
+        p["v21_aday"] = None
+        return
+    # İki ayrı ölçüm; aynı durum tekrar bildirilmez.
+    if p.get("v21_aday") != durum:
+        p["v21_aday"] = durum
+        return
+    if p.get("v21_durum") == durum:
+        return
+    baslik = "🚀 BÜYÜK HAREKET DEVAM EDİYOR" if durum == "devam" else "⚠️ GÜÇ KAYBI"
+    mesaj = (f"{baslik} — {symbol.removesuffix('TRY')}\n"
+             f"İlk sinyale göre: %{getiri:+.2f} | Zirveden düşüş: %{geri:.2f}\n"
+             f"~60sn momentum: %{mom:+.2f} | Tahmini alıcı: %{alici*100:.1f}\n"
+             f"Derinlik: {derinlik:.2f}x | Spread: %{spread:.2f}\n"
+             "Deneysel takip uyarısı; AL/SAT emri değil.")
+    if telegram_gonder(mesaj):
+        p["v21_durum"] = durum
+
+
 def izle_takip_guncelle(fiyatlar):
     """İZLE kaynağına özel hedef görülünce basamak mesajı yollar."""
     simdi = time.time()
@@ -2345,6 +2395,10 @@ def izle_takip_guncelle(fiyatlar):
         hedef_esikleri = tuple(
             float(x) for x in (p.get("hedef_esikleri") or HEDEF_BILDIR_ESIKLERI)
         )
+        buyuk = p.get("kaynak") in V21_BUYUK_KAYNAKLAR
+        if buyuk:
+            hedef_esikleri = V21_BUYUK_HEDEFLER
+            p["hedef_esikleri"] = list(hedef_esikleri)
         for esik in hedef_esikleri:
             if getiri < esik or esik in bildirilen:
                 continue
@@ -2371,8 +2425,15 @@ def izle_takip_guncelle(fiyatlar):
             p["hedef_bildirildi"] = True
             _izle_hedef_ogrenmede_isaretle(symbol, baslangic, esik)
             degisti = True
-            if esik >= max(hedef_esikleri):
+            if esik >= max(hedef_esikleri) and not buyuk:
                 p["aktif"] = False
+
+        if buyuk:
+            try:
+                v21_devam_kontrol(symbol, p, fiyat, getiri, simdi)
+            except Exception as e:
+                print("V21 devam kontrol hatası", symbol, e)
+            degisti = True
 
     if degisti:
         _izle_takip_kaydet()
