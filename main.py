@@ -196,7 +196,7 @@ V11_GUCLU_DEVAM_MESAJ_AKTIF = False  # V16: Güçlü Devam yalnız gölge; eski 
 V11_GUCLU_DEVAM_HEDEFLERI = (3.0, 5.0)
 # Yalniz Guclu Devam firsat mesaji canli; diger siniflar golgede izlenir.
 V11_SADECE_GUCLU_DEVAM_CANLI = True
-V11_CANLI_SURUM_ETIKETI = "V19-UST-DUZEY-ERKEN-KIRILIM"
+V11_CANLI_SURUM_ETIKETI = "V20-IKI-YOL-UST-KIRILIM"
 # V11 iyilestirme: devam kalitesini gec kalma tetiginden ayri olc.
 # Bu esikler sinyal kapisi DEGILDIR; canli mesajlari kaybettirmez.
 V11_DEVAM_KALITE_MIN_TEYIT = 2
@@ -2208,7 +2208,7 @@ def v14_yol_raporu(baslangic, bitis):
              ("ERKEN KIRILIM / FİYAT VETO", "Kırılım fiyat veto"),
              ("ANİ ELİT / FİYAT VETO", "Elit fiyat veto"),
              ("ANİ ÜST DÜZEY / FİYAT VETO", "Emir defteri fiyat veto"))
-    satirlar = ["📊 V11 V19 ÜST / ERKEN KIRILIM / EMİR DEFTERİ / ANİ ELİT / GÖLGE KARŞILAŞTIRMASI", "3 saatlik giriş fiyatı baz alınır."]
+    satirlar = ["📊 V11 V20 ÜST / ERKEN KIRILIM / EMİR DEFTERİ / ANİ ELİT / GÖLGE KARŞILAŞTIRMASI", "3 saatlik giriş fiyatı baz alınır."]
     for kod, ad in yollar:
         tamam = [k for k in V14_YOL_KAYITLARI if k.get("yol") == kod
                  and k.get("tamamlandi") and baslangic <= float(k.get("zaman", 0)) < bitis]
@@ -4743,9 +4743,10 @@ def ani_hareket_erken_guncelle(ticker):
         ust_duzey = ust_duzey and bool(aday.get("eski_yol")) and bool(teyit.get("uygun"))
         elit = bool(aday.get("eski_yol")) and bool(teyit.get("uygun")) and v17_ani_elit(aday, teyit)
         kirilim = v18_kirilim_teyit(aday, teyit)
-        ust_kirilim = v19_ust_kirilim(aday, teyit)
+        ust_yollar = v20_ust_kirilim_yollari(aday, teyit)
+        ust_kirilim = bool(ust_yollar)
         kirilim_yolu = "ÜST DÜZEY ERKEN KIRILIM" if ust_kirilim else "ERKEN KIRILIM"
-        metrikler.update(ust_kirilim=ust_kirilim, hacim_gecerli=aday.get("hacim_gecerli"))
+        metrikler.update(ust_kirilim=ust_kirilim, ust_kirilim_yollari=ust_yollar, hacim_gecerli=aday.get("hacim_gecerli"))
         metrikler.update(kirilim=kirilim, kirilim_hacim=aday.get("kirilim_hacim"),
                          tepe_orani=teyit.get("tepe_orani"), emir_defteri_ek_guc=ust_duzey, v11_uc_motor=True)
         if not elit and not kirilim:
@@ -4775,6 +4776,7 @@ def ani_hareket_erken_guncelle(ticker):
         mesaj = (
             f"{sinif_basligi}\n"
             f"Teyit yolları: {' + '.join(yollar)}\n"
+            + (f"Üst düzey profil: {' + '.join(ust_yollar)}\n" if ust_yollar else "")
             + ("➕ Emir defteri: üst düzey destek\n" if ust_duzey else "")
             + (f"15dk taban kırılımı | Hacim: {aday['kirilim_hacim']:.2f}x\n" if kirilim else "") +
             f"{kalin_coin_yazisi(gorunen)}\n"
@@ -5017,14 +5019,21 @@ def v18_kirilim_teyit(a,t):
     return bool(a.get("kirilim") and t.get("skor",0)>=70 and t.get("islem_baskisi",0)>=.65 and t.get("derinlik_orani",0)>=1.1 and 0<=t.get("spread",999)<=.35)
 
 
-def v19_ust_kirilim(a, t):
-    # Normal kırılımın alt sınıfı; yeni bağımsız giriş kapısı değildir.
-    return bool(v18_kirilim_teyit(a, t) and a.get("hacim_gecerli")
-                and t["skor"] >= 90 and a["d10"] >= 1.0
-                and a["hareket"] >= 1.5 and a["hacim_pulse"] >= 5.0
-                and a["rel_btc"] >= 1.0 and a["rel_piyasa"] >= 1.0
-                and 0 <= t["spread"] <= .25 and t["islem_baskisi"] >= .70
-                and t["derinlik_orani"] >= 1.2)
+def v20_ust_kirilim_yollari(a, t):
+    if not v18_kirilim_teyit(a, t) or not a.get("hacim_gecerli"):
+        return []
+    if t["skor"] < 90 or t["derinlik_orani"] < 1.2:
+        return []
+    yollar = []
+    if (a["d10"] >= 1.0 and a["hareket"] >= 1.5 and a["hacim_pulse"] >= 5
+            and a["rel_btc"] >= 1 and a["rel_piyasa"] >= 1
+            and 0 <= t["spread"] <= .25 and t["islem_baskisi"] >= .70):
+        yollar.append("HIZLI MOMENTUM")
+    if (a["d10"] >= .15 and a["hareket"] >= .35 and a["hacim_pulse"] >= 6
+            and a["rel_btc"] >= .35 and a["rel_piyasa"] >= .35
+            and 0 <= t["spread"] <= .20 and t["islem_baskisi"] >= .65):
+        yollar.append("HACİM DESTEKLİ")
+    return yollar
 
 
 def v17_ani_elit(a, t):
