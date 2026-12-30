@@ -196,7 +196,7 @@ V11_GUCLU_DEVAM_MESAJ_AKTIF = False  # V16: Güçlü Devam yalnız gölge; eski 
 V11_GUCLU_DEVAM_HEDEFLERI = (3.0, 5.0)
 # Yalniz Guclu Devam firsat mesaji canli; diger siniflar golgede izlenir.
 V11_SADECE_GUCLU_DEVAM_CANLI = True
-V11_CANLI_SURUM_ETIKETI = "V18-ERKEN-KIRILIM"
+V11_CANLI_SURUM_ETIKETI = "V19-UST-DUZEY-ERKEN-KIRILIM"
 # V11 iyilestirme: devam kalitesini gec kalma tetiginden ayri olc.
 # Bu esikler sinyal kapisi DEGILDIR; canli mesajlari kaybettirmez.
 V11_DEVAM_KALITE_MIN_TEYIT = 2
@@ -2202,11 +2202,13 @@ def v14_yol_raporu(baslangic, bitis):
              ("ANİ TEYİTLİ", "⚡ Eski Ani Teyitli"),
              ("ANİ ELİT", "🚀 Ani Elit [CANLI]"),
              ("ERKEN KIRILIM", "🚨 Erken Kırılım [CANLI]"),
+             ("ÜST DÜZEY ERKEN KIRILIM", "🚨🚀🚀 Üst Düzey Erken Kırılım [CANLI]"),
+             ("ÜST DÜZEY ERKEN KIRILIM / FİYAT VETO", "Üst kırılım fiyat veto"),
              ("ANİ FİLTRE GÖLGE", "Ani Elenen [GÖLGE]"),
              ("ERKEN KIRILIM / FİYAT VETO", "Kırılım fiyat veto"),
              ("ANİ ELİT / FİYAT VETO", "Elit fiyat veto"),
              ("ANİ ÜST DÜZEY / FİYAT VETO", "Emir defteri fiyat veto"))
-    satirlar = ["📊 V11 V18 ERKEN KIRILIM / EMİR DEFTERİ / ANİ ELİT / GÖLGE KARŞILAŞTIRMASI", "3 saatlik giriş fiyatı baz alınır."]
+    satirlar = ["📊 V11 V19 ÜST / ERKEN KIRILIM / EMİR DEFTERİ / ANİ ELİT / GÖLGE KARŞILAŞTIRMASI", "3 saatlik giriş fiyatı baz alınır."]
     for kod, ad in yollar:
         tamam = [k for k in V14_YOL_KAYITLARI if k.get("yol") == kod
                  and k.get("tamamlandi") and baslangic <= float(k.get("zaman", 0)) < bitis]
@@ -2249,10 +2251,10 @@ def izle_takip_baslat(aday):
     if mevcut and mevcut.get("aktif"):
         # Aynı coin önce İZLE, sonra Güçlü Devam Teyidi aldıysa eski takibi
         # yükselt; hedefler teyit fiyatından yeniden ve ayrı kaynakla ölçülsün.
-        if kaynak == "ERKEN KIRILIM":
-            if mevcut.get("kaynak") == "ERKEN KIRILIM":
+        if kaynak in ("ERKEN KIRILIM", "ÜST DÜZEY ERKEN KIRILIM"):
+            if mevcut.get("kaynak") in ("ERKEN KIRILIM", "ÜST DÜZEY ERKEN KIRILIM"):
                 return
-        elif kaynak != "V11 GÜÇLÜ DEVAM" or mevcut.get("kaynak") == "ERKEN KIRILIM":
+        elif kaynak != "V11 GÜÇLÜ DEVAM" or mevcut.get("kaynak") in ("ERKEN KIRILIM", "ÜST DÜZEY ERKEN KIRILIM"):
             return
 
     IZLE_TAKIP[symbol] = {
@@ -4701,6 +4703,7 @@ def ani_hareket_erken_guncelle(ticker):
             "rel_btc": rel_btc,
             "rel_piyasa": rel_piyasa,
             "hacim_pulse": hacim_pulse,
+            "hacim_gecerli": hacim_gecerli,
             "ticker_spread": spread,
             "kirilim": kirilim, "kirilim_hacim": kirilim_hacim,
             "eski_yol": hizli_yol or teyitli_yol,
@@ -4740,6 +4743,9 @@ def ani_hareket_erken_guncelle(ticker):
         ust_duzey = ust_duzey and bool(aday.get("eski_yol")) and bool(teyit.get("uygun"))
         elit = bool(aday.get("eski_yol")) and bool(teyit.get("uygun")) and v17_ani_elit(aday, teyit)
         kirilim = v18_kirilim_teyit(aday, teyit)
+        ust_kirilim = v19_ust_kirilim(aday, teyit)
+        kirilim_yolu = "ÜST DÜZEY ERKEN KIRILIM" if ust_kirilim else "ERKEN KIRILIM"
+        metrikler.update(ust_kirilim=ust_kirilim, hacim_gecerli=aday.get("hacim_gecerli"))
         metrikler.update(kirilim=kirilim, kirilim_hacim=aday.get("kirilim_hacim"),
                          tepe_orani=teyit.get("tepe_orani"), emir_defteri_ek_guc=ust_duzey, v11_uc_motor=True)
         if not elit and not kirilim:
@@ -4749,7 +4755,7 @@ def ani_hareket_erken_guncelle(ticker):
             continue
         # Tek mesaj, bağımsız motor kayıtları. Güncel alış fiyatı eski
         # ticker fiyatından çok uzaklaşmışsa yeni fırsat beklenir.
-        yollar = (["ERKEN KIRILIM"] if kirilim else []) + (["ANİ ELİT"] if elit else [])
+        yollar = ([kirilim_yolu] if kirilim else []) + (["ANİ ELİT"] if elit else [])
         ask = _ani_sayi(teyit.get("best_ask"))
         bid = _ani_sayi(teyit.get("best_bid"))
         eski = float(aday["fiyat"])
@@ -4759,10 +4765,12 @@ def ani_hareket_erken_guncelle(ticker):
             continue
         aday["fiyat"] = ask
         sinif_basligi = (
+            "🚨🚀🚀 V11 ÜST DÜZEY ERKEN KIRILIM" if ust_kirilim else
             "🚨🚀 V11 ERKEN KIRILIM" if kirilim else
             "🚀🚀 ANİ HAREKET — ELİT TEYİTLİ"
         )
-        takip_kaynagi = "ERKEN KIRILIM" if kirilim else "ANİ ELİT"
+        takip_kaynagi = kirilim_yolu if kirilim else "ANİ ELİT"
+        hacim_yazi = f"{aday['hacim_pulse']:.2f}x" if aday.get("hacim_gecerli") else "hesaplanamadı / pozitif fark yok"
         # İki canlı motor; üst düzey emir defteri ek destek ve gölge ölçümüdür.
         mesaj = (
             f"{sinif_basligi}\n"
@@ -4775,7 +4783,7 @@ def ani_hareket_erken_guncelle(ticker):
             f"🚀 10sn: %{float(aday['d10']):+.2f} | 20sn: %{float(aday['hareket']):+.2f}\n"
             f"📊 BTC farkı: %{float(aday['rel_btc']):+.2f} | "
             f"Piyasa farkı: %{float(aday['rel_piyasa']):+.2f}\n"
-            f"🔥 Hacim akışı: {float(aday['hacim_pulse']):.2f}x | "
+            f"🔥 Hacim akışı: {hacim_yazi} | "
             f"Spread: %{float(teyit['spread']):.2f}\n"
             f"📚 Alış/Satış derinliği: {float(teyit['derinlik_orani']):.2f}x | "
             f"İlk kademe: {float(teyit['tepe_orani']):.2f}x\n"
@@ -5007,6 +5015,16 @@ def v18_kirilim(g, d10, d20, rb, rp, spread):
 
 def v18_kirilim_teyit(a,t):
     return bool(a.get("kirilim") and t.get("skor",0)>=70 and t.get("islem_baskisi",0)>=.65 and t.get("derinlik_orani",0)>=1.1 and 0<=t.get("spread",999)<=.35)
+
+
+def v19_ust_kirilim(a, t):
+    # Normal kırılımın alt sınıfı; yeni bağımsız giriş kapısı değildir.
+    return bool(v18_kirilim_teyit(a, t) and a.get("hacim_gecerli")
+                and t["skor"] >= 90 and a["d10"] >= 1.0
+                and a["hareket"] >= 1.5 and a["hacim_pulse"] >= 5.0
+                and a["rel_btc"] >= 1.0 and a["rel_piyasa"] >= 1.0
+                and 0 <= t["spread"] <= .25 and t["islem_baskisi"] >= .70
+                and t["derinlik_orani"] >= 1.2)
 
 
 def v17_ani_elit(a, t):
