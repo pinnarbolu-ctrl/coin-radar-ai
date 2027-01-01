@@ -5359,12 +5359,17 @@ def _qdb():
     c.execute('CREATE TABLE IF NOT EXISTS e(id INTEGER PRIMARY KEY,s TEXT,p REAL,t REAL,profile TEXT,kind TEXT,features TEXT,reg TEXT,peak REAL DEFAULT 0,dip REAL DEFAULT 0,hit REAL,stop REAL,last REAL,n INTEGER DEFAULT 0,bad INTEGER DEFAULT 0,done INTEGER DEFAULT 0)')
     c.execute('CREATE INDEX IF NOT EXISTS q_idx ON e(s,profile,kind,t)')
     c.execute('CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT)')
+    c.execute('CREATE TABLE IF NOT EXISTS market(s TEXT,t INTEGER,p REAL,v REAL,PRIMARY KEY(s,t))')
+    c.execute('CREATE INDEX IF NOT EXISTS market_t ON market(t)')
+    c.execute('CREATE TABLE IF NOT EXISTS snapshots(s TEXT,t INTEGER,source TEXT,f TEXT,PRIMARY KEY(s,t,source))')
+    c.execute('CREATE INDEX IF NOT EXISTS snapshots_t ON snapshots(t)')
     return c
 
 def _qrecord(s,p,profile,kind,features):
     try:
         p=float(p); now=time.time()
         if not s or not _qm.isfinite(p) or p<=0:return
+        _qsnap(s,features,"candidate:"+str(profile)+":"+kind)
         f={}
         for k in _Q_BINS:
             v=features.get(k)
@@ -5421,18 +5426,58 @@ def _qrank(rows):
         return result
     return pick(good),pick(bad),pick(shadow)
 
+def _qearly(rows):
+    from collections import defaultdict
+    groups=defaultdict(list); bases=defaultdict(list)
+    for sym,t,profile,kind,raw,reg,hit,stop in rows:
+        win=hit is not None and (stop is None or hit<stop)
+        loss=stop is not None and not win
+        key=(profile,kind); item=(win,loss); bases[key].append(item)
+        f=_qformula(json.loads(raw))
+        for n in (1,2,3):
+            for combo in _qit.combinations(f,n):groups[key+(combo,)].append(item)
+    best=[]; worst=[]; shadow=[]
+    for (profile,kind,combo),g in groups.items():
+        n=len(g)
+        if n<5:continue
+        base=bases[profile,kind]; w=sum(x[0] for x in g)/n; risk=sum(x[1] for x in g)/n
+        if len(base)==n:continue
+        other=(sum(x[0] for x in base)-sum(x[0] for x in g))/(len(base)-n)
+        label=f'{profile}: '+ ' + '.join(combo)+f' | n={n} +5 %{w*100:.0f} / diğer %{other*100:.0f} risk %{risk*100:.0f}'
+        if w-other>=.1: (best if kind=='live' else shadow).append(((w-other)*n**.5,-len(combo),label))
+        if kind=='live' and other-w>=.1 and risk>=.3:worst.append(((other-w)*n**.5,-len(combo),label))
+    return [[x[2] for x in sorted(a,reverse=True)[:2]] for a in (best,worst,shadow)]
+
+def _qmarket_line(c,s,now):
+    rr=c.execute('SELECT t,p,v FROM market WHERE s=? AND t>=? ORDER BY t',(s,now-86400)).fetchall()
+    if len(rr)<16:return 'piyasa geçmişi yetersiz'
+    # First observed 5% move from a preceding rolling 60-minute low.
+    for j,(t,p,v) in enumerate(rr):
+        prior=[(i,x) for i,x in enumerate(rr[max(0,j-65):j],max(0,j-65)) if 0<t-x[0]<=3600]
+        if not prior:continue
+        i,(bt,bp,bv)=min(prior,key=lambda x:x[1][1])
+        if p/bp<1.05:continue
+        def mom(minutes):
+            candidates=[x for x in rr[max(0,i-65):i] if minutes*60<=bt-x[0]<=minutes*60+120]
+            return f'{100*(bp/candidates[-1][1]-1):+.1f}' if candidates else '?'
+        stamp=_qdt.fromtimestamp(bt,_qtz(_qtd(hours=3))).strftime('%H:%M')
+        return f'{stamp} {bp:.7g}→{p:.7g}; dip öncesi 3/5/15dk %{mom(3)}/{mom(5)}/{mom(15)} | {_qpre(c,s,bt)}'
+    return 'izlenen sürede 60dk içinde +5 yok'
+
 def _qtick(ticker):
     global _Q_LAST,_Q_REG
     now=time.time()
     if now-_Q_LAST<8:return
     _Q_LAST=now
     try:
-        prices={}; moves=[]; top=[]
+        prices={}; volumes={}; moves=[]; top=[]
         for r in ticker:
             try:
                 s=r['pair'];p=float(r['last'])
                 if not s.endswith('TRY') or not _qm.isfinite(p) or p<=0:continue
                 prices[s]=p
+                try: volumes[s]=float(r.get('volume',0) or 0)
+                except (ValueError,TypeError): volumes[s]=0
                 o=float(r.get('open',0) or 0)
                 if o>0:top.append((100*(p/o-1),s))
             except (ValueError,TypeError,KeyError):continue
@@ -5440,6 +5485,11 @@ def _qtick(ticker):
             med=_qstats.median(x[0] for x in top);_Q_REG='strong' if med>1 else 'weak' if med<-1 else 'flat'
         day=_qdt.fromtimestamp(now,_qtz(_qtd(hours=3)))
         with _Q_LOCK, _qdb() as c:
+            minute=int(now//60)*60
+            c.executemany('INSERT OR IGNORE INTO market VALUES(?,?,?,?)',((s,minute,p,volumes.get(s,0)) for s,p in prices.items()))
+            if not c.execute("SELECT 1 FROM snapshots WHERE t=? AND source='ticker' LIMIT 1",(minute,)).fetchone():
+                _qhistory(c,prices,volumes,now)
+            c.execute('DELETE FROM market WHERE t<?',(now-2*86400,))
             for i,s,p,t,peak,dip,hit,stop,last,n,bad in c.execute('SELECT id,s,p,t,peak,dip,hit,stop,last,n,bad FROM e WHERE done=0').fetchall():
                 if now-t>10800:
                     c.execute('UPDATE e SET done=? WHERE id=?',(1 if not bad and n>=30 and last and last-t>=10500 else 2,i));continue
@@ -5452,16 +5502,108 @@ def _qtick(ticker):
             good,bad,shadow=_qrank(rows)
             lines=['🧠 '+_Q_ENGINE+' KRİTER ÖĞRENME | 30 gün / 3 saat',f'Tamamlanan: {len(rows)} | otomatik eleme kapalı']
             for title,items in [('🟢 Korunacak',good),('🔴 Eleme adayı',bad),('🟡 Gölge keşif',shadow)]:lines.append(title);lines.extend(items or ['Yeterli doğrulanmış örnek yok'])
+            for title,items in zip(('Ön öğrenme +','Ön risk','Ön gölge'),_qearly(rows)):
+                if items:lines.append(title+' (kesin değil)');lines.extend(items)
             missed=[];caught=0
             for gain,s in sorted(top,reverse=True)[:10]:
                 if gain<=0:continue
-                rr=c.execute('SELECT kind,profile,hit,stop FROM e WHERE s=? AND t>?',(s,now-86400)).fetchall()
-                if any(k=='live' and h is not None and (st is None or h<st) for k,pr,h,st in rr):caught+=1
-                else:missed.append(s[:-3]+f' +%{gain:.1f} '+('aday var' if rr else 'kayıt yok'))
-            lines.append(f'24s ticker liderleri: temiz +5={caught}; diğer: '+', '.join(missed))
-        if telegram_gonder('\n'.join(lines)):
+                rr=c.execute('SELECT kind,profile,hit,stop,p,peak,dip,done,t FROM e WHERE s=? AND t>? ORDER BY t',(s,now-86400)).fetchall()
+                if any(k=='live' and h is not None and (st is None or h<st) for k,pr,h,st,*rest in rr):caught+=1
+                else:
+                    detail=''
+                    if rr:
+                        k,pr,h,st,p,pk,dp,done,t=rr[0]
+                        detail=f'{k} {pr} @{p:.7g} tepe/dip {pk:+.1f}/{dp:+.1f}'+(' (eksik)' if done!=1 else '')
+                    else:detail='aday yok'
+                    missed.append(s[:-3]+f' +%{gain:.1f} '+detail+' | '+_qmarket_line(c,s,now))
+            lines.append(f'24s ticker liderleri: temiz +5={caught}; diğer: '+'\n'.join(missed))
+        if telegram_gonder('\n'.join(lines)[:3900]):
             with _Q_LOCK,_qdb() as c:c.execute('INSERT OR REPLACE INTO meta VALUES(?,?)',('report:'+day.date().isoformat(),'1'))
     except Exception as e:print('[quality tick]',type(e).__name__,str(e)[:150])
+
+
+# Passive discovery: independent worker, no extra requests on the signal thread.
+import queue as _qq
+_Q_QUEUE=_qq.Queue(maxsize=512)
+_Q_PENDING=set()
+_Q_WORKER=None
+_Q_LAST_SCAN={}
+def _qsnap(s, data, source):
+    if not s or not isinstance(data,dict):return
+    f={k:v for k,v in data.items() if isinstance(v,(int,float,str,bool)) and (not isinstance(v,float) or _qm.isfinite(v))}
+    if not f:return
+    try:_Q_QUEUE.put_nowait((s,time.time(),source,f))
+    except _qq.Full:pass
+
+def _qworker():
+    while True:
+        s,t,source,f=_Q_QUEUE.get()
+        try:
+            with _qdb() as c:
+                c.execute('INSERT OR REPLACE INTO snapshots VALUES(?,?,?,?)',(s,int(t//60)*60,source,json.dumps(f,ensure_ascii=False)))
+        except Exception as e:print('[snapshot]',type(e).__name__)
+        finally:_Q_QUEUE.task_done()
+
+def _qstart():
+    global _Q_WORKER
+    if _Q_WORKER is None:
+        _Q_WORKER=_qth.Thread(target=_qworker,daemon=True);_Q_WORKER.start()
+
+def _qwrap(name,source):
+    original=globals().get(name)
+    if not callable(original):return
+    def wrapped(*args,**kwargs):
+        result=original(*args,**kwargs)
+        try:
+            a=args[0] if args else kwargs.get('symbol',kwargs.get('aday'))
+            if isinstance(a,dict):
+                f=_qfeatures(a);f.update(result if isinstance(result,dict) else {});_qsnap(a.get('symbol'),f,source)
+            elif isinstance(a,str) and isinstance(result,dict):_qsnap(a,result,source)
+        except Exception:pass
+        return result
+    globals()[name]=wrapped
+
+def _qhistory(c,prices,volumes,now):
+    # Ticker volume is rolling 24h volume, not executed flow.
+    old={}
+    for minutes in (3,5,15,30,60):
+        target=int(now//60)*60-minutes*60
+        old[minutes]=dict(c.execute('SELECT s,p FROM market WHERE t=?',(target,)))
+    moves={m:{s:100*(p/old[m][s]-1) for s,p in prices.items() if old[m].get(s,0)>0} for m in old}
+    med={m:_qstats.median(v.values()) if v else None for m,v in moves.items()}
+    minute=int(now//60)*60
+    records=[]
+    for s,p in prices.items():
+        f={'price':p,'volume24':volumes.get(s)}
+        for m,v in moves.items():
+            if s not in v:continue
+            f['mom'+str(m)]=v[s]
+            if 'BTCTRY' in v:f['btc_rel'+str(m)]=v[s]-v['BTCTRY']
+            if med[m] is not None:f['market_rel'+str(m)]=v[s]-med[m]
+        records.append((s,minute,'ticker',json.dumps(f)))
+    c.executemany('INSERT OR IGNORE INTO snapshots VALUES(?,?,?,?)',records)
+    c.execute('DELETE FROM snapshots WHERE t<?',(now-7*86400,))
+
+def _qpre(c,s,bt):
+    out=[]
+    for m in (5,15,30,60):
+        target=bt-m*60
+        rows=c.execute('SELECT source,t,f FROM snapshots WHERE s=? AND t<=? AND t>=? ORDER BY t DESC',(s,target,target-300)).fetchall()
+        f={};seen=set()
+        for source,t,raw in rows:
+            if source in seen:continue
+            seen.add(source);f.update(json.loads(raw))
+        if not f:continue
+        vals=[]
+        for k in ('mom5','btc_rel5','adx','rsi','macd_hist','hacim_pulse','spread','islem_baskisi','derinlik_orani','karar'):
+            if k in f:vals.append(k+'='+ (format(f[k],'.2g') if isinstance(f[k],(float,int)) else str(f[k])[:18]))
+        if vals:out.append(str(m)+'dk '+','.join(vals))
+    return ' / '.join(out) or 'ön veri yok'
+
+
+_qstart()
+for _qn,_qs in [("teknik_analiz_hesapla","technical"),("mikro_ivme_hesapla","micro"),("h_karar_hesapla","decision"),("_birikim_orderbook_ozet","book")]:
+    _qwrap(_qn,_qs)
 
 while True:
     try:
