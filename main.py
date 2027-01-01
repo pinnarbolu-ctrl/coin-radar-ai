@@ -2143,6 +2143,7 @@ def _v14_kaydet():
 
 
 def v14_yol_baslat(symbol, fiyat, yol, metrikler=None):
+    _qrecord(symbol,fiyat,yol,"live" if yol in ("ERKEN KIRILIM","ÜST DÜZEY ERKEN KIRILIM","ANİ ELİT") else "shadow",metrikler or {})
     try:
         fiyat = float(fiyat)
         if not symbol or fiyat <= 0 or not yol:
@@ -2719,6 +2720,7 @@ def al_ogrenme_baslat(
 
 
 def al_ogrenme_guncelle(ticker):
+    _qtick(ticker)
     if not AL_OGRENME_KAYITLARI:
         return
 
@@ -4584,6 +4586,7 @@ def _ani_fiyat_yaz(fiyat):
 
 
 def ani_hareket_erken_guncelle(ticker):
+    _qtick(ticker)
     """10 sn ticker akışından, %3 hedefinden önce mikro hızlanmayı bildirir.
 
     Bu katman V11 AL/İZLE kararını değiştirmez. Bir dakikalık mum kapanışını
@@ -4783,6 +4786,7 @@ def ani_hareket_erken_guncelle(ticker):
     for aday in mesaj_adaylari:
         teyit = ani_emir_defteri_teyidi(aday)
         if not teyit or not (teyit.get("uygun") or v18_kirilim_teyit(aday, teyit)):
+            _qrecord(aday.get("symbol"),aday.get("fiyat"),"TEYİT ELENEN","shadow",dict(aday,**(teyit or {})))
             print(
                 f"[ANİ/EMİR DEFTERİ GÖLGE] {aday['symbol']} | "
                 f"{(teyit or {}).get('neden', 'teyit verisi yok')}"
@@ -5339,6 +5343,125 @@ telegram_gonder(
     "⚡ Ani Hareket: fiyat + hacim + emir defteri teyidi açık.\n"
     "🔕 Ayrı Pump Öncesi Birikim mesajı kapalı."
 )
+
+_Q_ENGINE = 'V11'
+# Independent quality research; no live gate changes.
+import sqlite3 as _qsql, itertools as _qit, math as _qm, threading as _qth
+from datetime import datetime as _qdt, timezone as _qtz, timedelta as _qtd
+import statistics as _qstats
+_Q_LOCK = _qth.RLock()
+_Q_LAST = 0
+_Q_REG = 'unknown'
+_Q_PATH = os.path.join(os.getenv('RAILWAY_VOLUME_MOUNT_PATH') or '.', _Q_ENGINE+'_quality.sqlite')
+_Q_BINS = {'kod_kalite':(60,70,76,85),'kod_genel':(65,80),'kod_momentum_blok':(40,50,70),'adx':(20,30,45),'hacim':(2,5,10),'d3':(0,.15,.31,.7),'d5':(0,.32,.5,1),'btc_fark3':(0,1,3),'gec_kalma_getiri':(.5,1,2),'hacim_pulse':(2,5,10),'kirilim_hacim':(3,5,10),'d10':(.12,.3,.75),'hareket':(.35,.75,1.5),'skor':(80,90,100),'islem_baskisi':(.65,.75,.85),'spread':(.15,.25,.35),'derinlik_orani':(1.1,1.5,3),'rel_btc':(0,.25,1),'rel_piyasa':(0,.25,1),'rise':(2,8,15),'green':(2,3,5),'red':(5,6,8),'rebound':(.5,1,2)}
+def _qdb():
+    c=_qsql.connect(_Q_PATH,timeout=5)
+    c.execute('CREATE TABLE IF NOT EXISTS e(id INTEGER PRIMARY KEY,s TEXT,p REAL,t REAL,profile TEXT,kind TEXT,features TEXT,reg TEXT,peak REAL DEFAULT 0,dip REAL DEFAULT 0,hit REAL,stop REAL,last REAL,n INTEGER DEFAULT 0,bad INTEGER DEFAULT 0,done INTEGER DEFAULT 0)')
+    c.execute('CREATE INDEX IF NOT EXISTS q_idx ON e(s,profile,kind,t)')
+    c.execute('CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT)')
+    return c
+
+def _qrecord(s,p,profile,kind,features):
+    try:
+        p=float(p); now=time.time()
+        if not s or not _qm.isfinite(p) or p<=0:return
+        f={}
+        for k in _Q_BINS:
+            v=features.get(k)
+            if v is not None and not isinstance(v,bool):
+                try:
+                    v=float(v)
+                    if _qm.isfinite(v):f[k]=v
+                except (ValueError,TypeError):pass
+        if features.get('hacim_gecerli') is False:f.pop('hacim_pulse',None)
+        with _Q_LOCK, _qdb() as c:
+            if c.execute('SELECT 1 FROM e WHERE s=? AND profile=? AND kind=? AND t>?',(s,profile,kind,now-10800)).fetchone():return
+            c.execute('INSERT INTO e(s,p,t,profile,kind,features,reg) VALUES(?,?,?,?,?,?,?)',(s,p,now,str(profile),kind,json.dumps(f),_Q_REG))
+    except Exception as e:print('[quality record]',type(e).__name__)
+
+def _qfeatures(a):
+    f=dict(a); f.update(a.get('teknik') or {}); f.update(a.get('mikro') or {})
+    for k,v in [('kod_kalite','kod_oneri_kalite'),('kod_genel','kod_oneri_genel_norm'),('kod_momentum_blok','kod_oneri_momentum_blok')]:
+        if v in a:f[k]=a[v]
+    return f
+
+def _qformula(f):
+    out=[]
+    for k,v in f.items():
+        b=_Q_BINS[k]; i=sum(v>=x for x in b)
+        out.append(k+(' < '+str(b[0]) if i==0 else ' ≥ '+str(b[-1]) if i==len(b) else ' '+str(b[i-1])+'–<'+str(b[i])))
+    return sorted(out)
+
+def _qrank(rows):
+    from collections import defaultdict
+    groups=defaultdict(list); base=defaultdict(list)
+    for s,t,profile,kind,raw,reg,hit,stop in rows:
+        win=hit is not None and (stop is None or hit<stop); loss=stop is not None and not win
+        item=(s,t,reg,win,loss); key=(profile,kind);base[key].append(item)
+        for n in (1,2,3):
+            for combo in _qit.combinations(_qformula(json.loads(raw)),n):groups[key+ (combo,)].append(item)
+    good=[];bad=[];shadow=[]
+    for (profile,kind,combo),g in groups.items():
+        n=len(g); regimes={x[2] for x in g if x[2]!='unknown'}; days={int((x[1]+10800)//86400) for x in g}
+        if n<40 or len(regimes)<2 or len(days)<3 or len({x[0] for x in g})<5:continue
+        w=sum(x[3] for x in g)/n;l=sum(x[4] for x in g)/n
+        # Chronological holdout: require direction to repeat in both halves.
+        g=sorted(g,key=lambda x:x[1]); halves=(g[:n//2],g[n//2:]); rates=[sum(x[3] for x in h)/len(h) for h in halves]
+        baseline=sum(x[3] for x in base[profile,kind])/len(base[profile,kind])
+        label=f'{profile}: '+ ' + '.join(combo)+f' | n={n} +5 %{w*100:.0f} risk %{l*100:.0f}'
+        if min(rates)>=.4 and w>=baseline+.08: (good if kind=='live' else shadow).append((w-baseline,n,label))
+        if kind=='live' and max(rates)<=.25 and l>=.4 and w<=baseline-.08:bad.append((baseline-w,n,label))
+    def pick(a):
+        result=[];seen=set()
+        for _,_,label in sorted(a,reverse=True):
+            key=label.split(' | n=',1)[0]
+            if key in seen:continue
+            seen.add(key);result.append(label)
+            if len(result)==3:break
+        return result
+    return pick(good),pick(bad),pick(shadow)
+
+def _qtick(ticker):
+    global _Q_LAST,_Q_REG
+    now=time.time()
+    if now-_Q_LAST<8:return
+    _Q_LAST=now
+    try:
+        prices={}; moves=[]; top=[]
+        for r in ticker:
+            try:
+                s=r['pair'];p=float(r['last'])
+                if not s.endswith('TRY') or not _qm.isfinite(p) or p<=0:continue
+                prices[s]=p
+                o=float(r.get('open',0) or 0)
+                if o>0:top.append((100*(p/o-1),s))
+            except (ValueError,TypeError,KeyError):continue
+        if top:
+            med=_qstats.median(x[0] for x in top);_Q_REG='strong' if med>1 else 'weak' if med<-1 else 'flat'
+        day=_qdt.fromtimestamp(now,_qtz(_qtd(hours=3)))
+        with _Q_LOCK, _qdb() as c:
+            for i,s,p,t,peak,dip,hit,stop,last,n,bad in c.execute('SELECT id,s,p,t,peak,dip,hit,stop,last,n,bad FROM e WHERE done=0').fetchall():
+                if now-t>10800:
+                    c.execute('UPDATE e SET done=? WHERE id=?',(1 if not bad and n>=30 and last and last-t>=10500 else 2,i));continue
+                if s not in prices:continue
+                g=100*(prices[s]/p-1);gap=now-(last or t)
+                c.execute('UPDATE e SET peak=?,dip=?,hit=?,stop=?,last=?,n=n+1,bad=? WHERE id=?',(max(peak,g),min(dip,g),hit or (now if g>=5 else None),stop or (now if g<=-2.5 else None),now,int(bool(bad or gap>300)),i))
+            c.execute('DELETE FROM e WHERE t<?',(now-30*86400,))
+            if day.hour<21 or c.execute('SELECT 1 FROM meta WHERE k=?',('report:'+day.date().isoformat(),)).fetchone():return
+            rows=c.execute('SELECT s,t,profile,kind,features,reg,hit,stop FROM e WHERE done=1').fetchall()
+            good,bad,shadow=_qrank(rows)
+            lines=['🧠 '+_Q_ENGINE+' KRİTER ÖĞRENME | 30 gün / 3 saat',f'Tamamlanan: {len(rows)} | otomatik eleme kapalı']
+            for title,items in [('🟢 Korunacak',good),('🔴 Eleme adayı',bad),('🟡 Gölge keşif',shadow)]:lines.append(title);lines.extend(items or ['Yeterli doğrulanmış örnek yok'])
+            missed=[];caught=0
+            for gain,s in sorted(top,reverse=True)[:10]:
+                if gain<=0:continue
+                rr=c.execute('SELECT kind,profile,hit,stop FROM e WHERE s=? AND t>?',(s,now-86400)).fetchall()
+                if any(k=='live' and h is not None and (st is None or h<st) for k,pr,h,st in rr):caught+=1
+                else:missed.append(s[:-3]+f' +%{gain:.1f} '+('aday var' if rr else 'kayıt yok'))
+            lines.append(f'24s ticker liderleri: temiz +5={caught}; diğer: '+', '.join(missed))
+        if telegram_gonder('\n'.join(lines)):
+            with _Q_LOCK,_qdb() as c:c.execute('INSERT OR REPLACE INTO meta VALUES(?,?)',('report:'+day.date().isoformat(),'1'))
+    except Exception as e:print('[quality tick]',type(e).__name__,str(e)[:150])
 
 while True:
     try:
